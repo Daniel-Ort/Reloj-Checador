@@ -96,4 +96,15 @@ class ProfileTest extends TestCase
 
         $this->assertNotNull($user->fresh());
     }
+
+    public function test_last_active_tenant_administrator_cannot_delete_their_account(): void
+    {
+        $user = User::factory()->create();
+        $tenantId = $this->assignTestTenantRole($user);
+
+        $this->actingAs($user)->delete('/profile', ['password' => 'password'])->assertStatus(409);
+
+        $this->assertDatabaseHas('users', ['id' => $user->id]);
+        $this->assertDatabaseHas('tenant_users', ['tenant_id' => $tenantId, 'user_id' => $user->id, 'role' => 'tenant_admin']);
+    }
 }

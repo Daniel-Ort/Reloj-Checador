@@ -89,6 +89,9 @@ class AdminUserController extends Controller
         $central = DB::connection();
         $tenantIds = array_map('intval', array_keys($memberships));
         $existingTenantIds = $central->table('tenant_users')->where('user_id', $user->id)->pluck('tenant_id')->map(fn ($id): int => (int) $id)->all();
+        $lockTenantIds = array_values(array_unique(array_merge($tenantIds, $existingTenantIds)));
+        sort($lockTenantIds);
+        $central->table('tenants')->whereIn('id', $lockTenantIds)->orderBy('id')->lockForUpdate()->get();
         $existingTenants = Tenant::whereIn('id', $tenantIds)->get()->keyBy('id');
 
         if ($existingTenants->count() !== count(array_unique($tenantIds))) {

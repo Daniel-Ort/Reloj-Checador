@@ -3,12 +3,14 @@
 namespace Tests\Feature;
 
 use App\Models\User;
+use App\Services\TenantConnectionManager;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\TestCase;
 
 class TenantWorkforceManagementTest extends TestCase
@@ -25,6 +27,7 @@ class TenantWorkforceManagementTest extends TestCase
 
         $migration = require base_path('database/migrations/central/2026_12_18_000001_create_control_plane_schema.php');
         $migration->up();
+        (require base_path('database/migrations/central/2026_12_20_173506_add_operation_id_to_tenant_databases.php'))->up();
 
         $tenantDatabasePath = tempnam(sys_get_temp_dir(), 'tenant-workforce-');
 
@@ -308,7 +311,7 @@ class TenantWorkforceManagementTest extends TestCase
             'timezone' => '',
             'address' => '',
             'is_active' => '1',
-        ])->assertSessionHasErrors('branches');
+        ])->assertStatus(409);
 
         $branchId = (int) DB::connection(self::TENANT_FIXTURE_CONNECTION)
             ->table('branches')
@@ -327,7 +330,7 @@ class TenantWorkforceManagementTest extends TestCase
         $this->post(route('tenant.employees.store'), [
             ...$employeePayload,
             'employee_code' => 'E-0002',
-        ])->assertSessionHasErrors('employees');
+        ])->assertStatus(409);
 
         $this->assertSame(1, DB::connection(self::TENANT_FIXTURE_CONNECTION)->table('branches')->count());
         $this->assertSame(1, DB::connection(self::TENANT_FIXTURE_CONNECTION)->table('employees')->count());
@@ -383,6 +386,123 @@ class TenantWorkforceManagementTest extends TestCase
         }
     }
 
+    public function test_tenant_admin_manages_only_new_accounts_in_their_company(): void
+    {
+        $admin = $this->createTenantUser();
+        $tenantId = (int) $admin->memberships()->value('tenant_id');
+        $planId = DB::table('plans')->insertGetId([
+            'code' => 'USERS', 'name' => 'Users', 'limits' => json_encode(['max_users' => 3]),
+            'is_active' => true, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('tenants')->where('id', $tenantId)->update(['plan_id' => $planId]);
+        $existing = User::factory()->create(['email' => 'existing@example.test']);
+        $payload = [
+            'name' => 'Nuevo Usuario', 'email' => 'new@example.test',
+            'password' => 'Strong-Password-12345', 'password_confirmation' => 'Strong-Password-12345',
+            'role' => 'manager',
+        ];
+
+        $this->actingAs($admin)->get(route('tenant.users.index'))->assertOk();
+        $this->post(route('tenant.users.store'), [...$payload, 'email' => 'EXISTING@example.test'])->assertSessionHasErrors('email');
+        $this->post(route('tenant.users.store'), [...$payload, 'role' => 'super_admin'])->assertSessionHasErrors('role');
+        $this->post(route('tenant.users.store'), $payload)->assertRedirect(route('tenant.users.index'));
+
+        $created = User::where('email', 'new@example.test')->firstOrFail();
+        $this->assertDatabaseHas('tenant_users', ['tenant_id' => $tenantId, 'user_id' => $created->id, 'role' => 'manager']);
+        $this->assertDatabaseMissing('tenant_users', ['tenant_id' => $tenantId, 'user_id' => $existing->id]);
+        $this->patch(route('tenant.users.update', $created->id), ['role' => 'tenant_admin'])->assertRedirect();
+        $this->delete(route('tenant.users.destroy', $admin->id))->assertRedirect();
+        $this->assertDatabaseMissing('tenant_users', ['tenant_id' => $tenantId, 'user_id' => $admin->id]);
+        $this->assertDatabaseHas('users', ['id' => $admin->id]);
+    }
+
+    public function test_tenant_users_cannot_cross_companies_escalate_or_remove_the_last_admin(): void
+    {
+        $admin = $this->createTenantUser();
+        $tenantId = (int) $admin->memberships()->value('tenant_id');
+        $other = User::factory()->create();
+        $otherTenantId = $this->assignTestTenantRole($other);
+        $manager = User::factory()->create();
+        DB::table('tenant_users')->insert([
+            'tenant_id' => $tenantId, 'user_id' => $manager->id, 'role' => 'manager',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $this->actingAs($admin)->delete(route('tenant.users.destroy', $other->id))->assertNotFound();
+        $this->patch(route('tenant.users.update', $manager->id), ['role' => 'super_admin'])->assertSessionHasErrors('role');
+        $this->patch(route('tenant.users.update', $admin->id), ['role' => 'manager'])->assertStatus(409);
+        $this->delete(route('tenant.users.destroy', $admin->id))->assertStatus(409);
+        $this->assertDatabaseHas('tenant_users', ['tenant_id' => $otherTenantId, 'user_id' => $other->id, 'role' => 'tenant_admin']);
+        $this->actingAs($manager)->get(route('tenant.users.index'))->assertForbidden();
+    }
+
+    public function test_tenant_connection_is_restored_between_two_tenants_after_an_exception(): void
+    {
+        $admin = $this->createTenantUser();
+        $tenantA = DB::table('tenant_databases')->where('tenant_id', $admin->memberships()->value('tenant_id'))->first();
+        $other = User::factory()->create();
+        $tenantBId = $this->assignTestTenantRole($other);
+        $secondPath = tempnam(sys_get_temp_dir(), 'tenant-switch-');
+        $this->assertNotFalse($secondPath);
+        $tenantBIdRecord = DB::table('tenant_databases')->insertGetId([
+            'tenant_id' => $tenantBId, 'database_name' => $secondPath, 'host' => '127.0.0.1',
+            'port' => 5432, 'username' => 'sqlite', 'credential_secret_ref' => 'local-env:DB_PASSWORD',
+            'sslmode' => 'prefer', 'schema_version' => '2026_12_20_155848_create_tenant_daily_attendance_caps_table',
+            'operation_id' => '1c6b8ee4-937a-4da6-83d7-c903151b1f02', 'is_active' => true,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $tenantB = DB::table('tenant_databases')->where('id', $tenantBIdRecord)->first();
+        $original = config('database.connections.tenant');
+        $manager = app(TenantConnectionManager::class);
+
+        try {
+            try {
+                $manager->activate($tenantA);
+                $this->assertSame($this->tenantDatabasePath, DB::connection('tenant')->getDatabaseName());
+                try {
+                    app(TenantConnectionManager::class)->activate($tenantB);
+                    $this->fail('A nested tenant switch must be rejected.');
+                } catch (\RuntimeException $exception) {
+                    $this->assertStringContainsString('already active', $exception->getMessage());
+                }
+                $this->assertSame($this->tenantDatabasePath, DB::connection('tenant')->getDatabaseName());
+                throw new \RuntimeException('Request failed.');
+            } catch (\RuntimeException $exception) {
+                $this->assertSame('Request failed.', $exception->getMessage());
+            } finally {
+                $manager->release();
+            }
+
+            $this->assertSame($original, config('database.connections.tenant'));
+            $manager->activate($tenantB);
+            $this->assertSame($secondPath, DB::connection('tenant')->getDatabaseName());
+            $manager->release();
+            $manager->release();
+            $this->assertSame($original, config('database.connections.tenant'));
+        } finally {
+            $manager->release();
+            unlink($secondPath);
+        }
+    }
+
+    public function test_connection_manager_rechecks_registry_before_connecting(): void
+    {
+        $admin = $this->createTenantUser();
+        $tenantId = (int) $admin->memberships()->value('tenant_id');
+        $database = DB::table('tenant_databases')->where('tenant_id', $tenantId)->first();
+        DB::table('tenant_databases')->where('tenant_id', $tenantId)->update(['operation_id' => null]);
+        $original = config('database.connections.tenant');
+
+        try {
+            (new TenantConnectionManager)->activate($database);
+            $this->fail('A stale registry snapshot must not activate a tenant connection.');
+        } catch (HttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+        }
+
+        $this->assertSame($original, config('database.connections.tenant'));
+    }
+
     private function createTenantUser(string $role = 'tenant_admin'): User
     {
         $user = User::factory()->create();
@@ -396,7 +516,8 @@ class TenantWorkforceManagementTest extends TestCase
             'username' => 'sqlite',
             'credential_secret_ref' => 'local-env:DB_PASSWORD',
             'sslmode' => 'prefer',
-            'schema_version' => '2026_12_19_063953_add_tenant_workforce_schema',
+            'schema_version' => '2026_12_20_155848_create_tenant_daily_attendance_caps_table',
+            'operation_id' => '1c6b8ee4-937a-4da6-83d7-c903151b1f02',
             'is_active' => true,
             'created_at' => now(),
             'updated_at' => now(),
@@ -453,6 +574,12 @@ class TenantWorkforceManagementTest extends TestCase
             $kioskMigration->up();
             $workforceMigration = require base_path('database/migrations/tenant/2026_12_19_063953_add_tenant_workforce_schema.php');
             $workforceMigration->up();
+            $reportingMigration = require base_path('database/migrations/tenant/2026_12_20_152159_add_attendance_reporting_schema.php');
+            $reportingMigration->up();
+            $outboxMigration = require base_path('database/migrations/tenant/2026_12_20_154935_create_attendance_recalculation_requests_table.php');
+            $outboxMigration->up();
+            $capsMigration = require base_path('database/migrations/tenant/2026_12_20_155848_create_tenant_daily_attendance_caps_table.php');
+            $capsMigration->up();
         } finally {
             DB::setDefaultConnection($originalDefault);
             DB::purge(self::TENANT_FIXTURE_CONNECTION);

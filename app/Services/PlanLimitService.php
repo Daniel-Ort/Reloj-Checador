@@ -36,7 +36,8 @@ class PlanLimitService
         }
 
         $existingMembership = $existingUserId !== null
-            && $connection->table('tenant_users')->where('tenant_id', $tenantId)->where('user_id', $existingUserId)->exists();
+            && $connection->table('tenant_users')->where('tenant_id', $tenantId)
+                ->where('user_id', $existingUserId)->where('role', '!=', 'super_admin')->exists();
 
         if ($existingMembership) {
             return;
@@ -48,9 +49,7 @@ class PlanLimitService
             ->count();
 
         if ($userCount >= (int) $maxUsers) {
-            throw ValidationException::withMessages([
-                'memberships' => 'El plan de esta empresa alcanzó el límite de usuarios.',
-            ]);
+            abort(409, 'El plan de esta empresa alcanzó el límite de usuarios.');
         }
     }
 
@@ -78,7 +77,7 @@ class PlanLimitService
         }
     }
 
-    public function assertCanAddTenantResource(int $tenantId, string $resource, int $currentCount): void
+    public function assertCanAddTenantResource(int $tenantId, string $resource, callable $countResources): void
     {
         $limitKey = match ($resource) {
             'branches' => 'max_branches',
@@ -110,10 +109,8 @@ class PlanLimitService
         $limits = json_decode((string) $plan->limits, true);
         $maximum = is_array($limits) ? ($limits[$limitKey] ?? null) : null;
 
-        if (is_numeric($maximum) && $currentCount >= (int) $maximum) {
-            throw ValidationException::withMessages([
-                $resource => 'El plan de esta empresa alcanzó el límite de '.$label.'.',
-            ]);
+        if (is_numeric($maximum) && $countResources() >= (int) $maximum) {
+            abort(409, 'El plan de esta empresa alcanzó el límite de '.$label.'.');
         }
     }
 }

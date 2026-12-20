@@ -8,6 +8,7 @@ use Database\Seeders\LaborLawPolicySeeder;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use InvalidArgumentException;
 use LogicException;
 use RuntimeException;
@@ -20,86 +21,132 @@ class TenantProvisioner
 
     private const TENANT_KIOSK_MIGRATIONS = 'database/migrations/tenant';
 
-    private const SCHEMA_VERSION = '2026_12_19_063953_add_tenant_workforce_schema';
+    public const SCHEMA_VERSION = '2026_12_20_155848_create_tenant_daily_attendance_caps_table';
 
     public function provision(TenantDatabase $tenantDatabase): bool
     {
-        $databaseName = $this->validateDatabaseName($tenantDatabase->database_name);
+        $this->validateDatabaseName($tenantDatabase->database_name);
 
         if ($tenantDatabase->getConnection()->transactionLevel() > 0 || DB::connection()->transactionLevel() > 0) {
             throw new LogicException('Tenant databases must be provisioned outside a database transaction.');
         }
 
-        $tenantDatabase->forceFill(['schema_version' => null])->save();
+        $registryConnection = $tenantDatabase->getConnection();
+        $databaseId = $tenantDatabase->getKey();
 
-        $databaseCreated = $this->withAdminConnection($tenantDatabase, function ($connection) use ($databaseName): bool {
-            if ($this->databaseExistsOn($connection, $databaseName)) {
-                return false;
+        if ($databaseId === null) {
+            throw new LogicException('Tenant database registry records must be persisted before provisioning.');
+        }
+
+        return $registryConnection->transaction(function () use ($registryConnection, $databaseId): bool {
+            $tenantDatabase = TenantDatabase::on($registryConnection->getName())
+                ->whereKey($databaseId)
+                ->lockForUpdate()
+                ->first();
+
+            if ($tenantDatabase === null) {
+                throw new TenantProvisioningConflictException('Tenant database registry record changed before provisioning.');
             }
 
-            try {
-                $connection->statement(sprintf('CREATE DATABASE "%s" WITH ENCODING \'UTF8\' TEMPLATE template0', $databaseName));
-            } catch (QueryException $exception) {
-                if (($exception->errorInfo[0] ?? (string) $exception->getCode()) !== '42P04'
-                    || ! $this->databaseExistsOn($connection, $databaseName)) {
-                    throw $exception;
+            $databaseName = $this->validateDatabaseName($tenantDatabase->database_name);
+            $previousSchemaVersion = $tenantDatabase->schema_version;
+            $previousOperationId = $tenantDatabase->operation_id;
+            $operationId = (string) Str::uuid();
+
+            $databaseCreated = $this->withAdminConnection($tenantDatabase, function ($connection) use ($databaseName, $tenantDatabase): bool {
+                if ($this->databaseExistsOn($connection, $databaseName)) {
+                    $this->assertDatabaseOwnership($connection, $databaseName, (int) $tenantDatabase->tenant_id);
+
+                    return false;
                 }
 
-                return false;
-            }
+                try {
+                    $connection->statement(sprintf('CREATE DATABASE "%s" WITH ENCODING \'UTF8\' TEMPLATE template0', $databaseName));
+                } catch (QueryException $exception) {
+                    if (($exception->errorInfo[0] ?? (string) $exception->getCode()) !== '42P04'
+                        || ! $this->databaseExistsOn($connection, $databaseName)) {
+                        throw $exception;
+                    }
 
-            return true;
-        });
+                    $this->assertDatabaseOwnership($connection, $databaseName, (int) $tenantDatabase->tenant_id);
 
-        $this->withTenantConnection($tenantDatabase, function (): void {
-            foreach ([self::TENANT_MIGRATION, self::TENANT_KIOSK_MIGRATIONS] as $migrationPath) {
-                $migrationExitCode = Artisan::call('migrate', [
+                    return false;
+                }
+
+                $this->markDatabaseOwnership($connection, $databaseName, (int) $tenantDatabase->tenant_id);
+
+                return true;
+            });
+
+            $this->withTenantConnection($tenantDatabase, function (): void {
+                foreach ([self::TENANT_MIGRATION, self::TENANT_KIOSK_MIGRATIONS] as $migrationPath) {
+                    $migrationExitCode = Artisan::call('migrate', [
+                        '--database' => 'tenant',
+                        '--path' => $migrationPath,
+                        '--force' => true,
+                        '--no-interaction' => true,
+                    ]);
+
+                    if ($migrationExitCode !== 0) {
+                        throw new RuntimeException('Tenant operational migrations failed: '.trim(Artisan::output()));
+                    }
+                }
+
+                $tenant = DB::connection('tenant');
+
+                if (! $tenant->getSchemaBuilder()->hasTable('labor_law_policies')) {
+                    throw new RuntimeException('Tenant migrations did not create labor_law_policies.');
+                }
+
+                $seederExitCode = Artisan::call('db:seed', [
                     '--database' => 'tenant',
-                    '--path' => $migrationPath,
+                    '--class' => LaborLawPolicySeeder::class,
                     '--force' => true,
                     '--no-interaction' => true,
                 ]);
 
-                if ($migrationExitCode !== 0) {
-                    throw new RuntimeException('Tenant operational migrations failed: '.trim(Artisan::output()));
+                if ($seederExitCode !== 0) {
+                    throw new RuntimeException('Tenant labor policy seeding failed: '.trim(Artisan::output()));
                 }
-            }
+            });
 
-            $tenant = DB::connection('tenant');
+            $publication = $registryConnection->table('tenant_databases')->where('id', $databaseId);
+            $previousSchemaVersion === null
+                ? $publication->whereNull('schema_version')
+                : $publication->where('schema_version', $previousSchemaVersion);
+            $previousOperationId === null
+                ? $publication->whereNull('operation_id')
+                : $publication->where('operation_id', $previousOperationId);
 
-            if (! $tenant->getSchemaBuilder()->hasTable('labor_law_policies')) {
-                throw new RuntimeException('Tenant migrations did not create labor_law_policies.');
-            }
-
-            $seederExitCode = Artisan::call('db:seed', [
-                '--database' => 'tenant',
-                '--class' => LaborLawPolicySeeder::class,
-                '--force' => true,
-                '--no-interaction' => true,
+            $published = $publication->update([
+                'schema_version' => self::SCHEMA_VERSION,
+                'operation_id' => $operationId,
+                'last_migrated_at' => now(),
+                'is_active' => true,
+                'updated_at' => now(),
             ]);
 
-            if ($seederExitCode !== 0) {
-                throw new RuntimeException('Tenant labor policy seeding failed: '.trim(Artisan::output()));
+            if ($published !== 1) {
+                throw new TenantProvisioningConflictException('Tenant schema publication lost its compare-and-swap; retry provisioning.');
             }
+
+            return $databaseCreated;
         });
-
-        $tenantDatabase->forceFill([
-            'schema_version' => self::SCHEMA_VERSION,
-            'last_migrated_at' => now(),
-            'is_active' => true,
-        ])->save();
-
-        return $databaseCreated;
     }
 
     public function databaseExists(TenantDatabase $tenantDatabase): bool
     {
         $databaseName = $this->validateDatabaseName($tenantDatabase->database_name);
 
-        return $this->withAdminConnection(
-            $tenantDatabase,
-            fn ($connection): bool => $this->databaseExistsOn($connection, $databaseName),
-        );
+        return $this->withAdminConnection($tenantDatabase, function ($connection) use ($databaseName, $tenantDatabase): bool {
+            if (! $this->databaseExistsOn($connection, $databaseName)) {
+                return false;
+            }
+
+            $this->assertDatabaseOwnership($connection, $databaseName, (int) $tenantDatabase->tenant_id);
+
+            return true;
+        });
     }
 
     private function validateDatabaseName(string $databaseName): string
@@ -116,6 +163,33 @@ class TenantProvisioner
         return $connection->table('pg_database')
             ->where('datname', $databaseName)
             ->exists();
+    }
+
+    private function assertDatabaseOwnership($connection, string $databaseName, int $tenantId): void
+    {
+        $database = $connection->selectOne(
+            "SELECT shobj_description(oid, 'pg_database') AS comment FROM pg_database WHERE datname = ?",
+            [$databaseName],
+        );
+        $expectedMarker = sprintf('reloj-checador:tenant:%d', $tenantId);
+
+        if (($database->comment ?? null) !== $expectedMarker) {
+            throw new TenantDatabaseOwnershipException(
+                "Existing database [{$databaseName}] is not marked as owned by tenant [{$tenantId}]; it was left unchanged.",
+            );
+        }
+    }
+
+    private function markDatabaseOwnership($connection, string $databaseName, int $tenantId): void
+    {
+        $marker = sprintf('reloj-checador:tenant:%d', $tenantId);
+        $quotedMarker = $connection->getPdo()->quote($marker);
+
+        if ($quotedMarker === false) {
+            throw new RuntimeException('Could not safely mark the newly created tenant database owner.');
+        }
+
+        $connection->statement(sprintf('COMMENT ON DATABASE "%s" IS %s', $databaseName, $quotedMarker));
     }
 
     private function withAdminConnection(TenantDatabase $tenantDatabase, callable $callback): mixed

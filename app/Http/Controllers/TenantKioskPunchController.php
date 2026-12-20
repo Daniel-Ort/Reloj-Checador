@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\RegistrarChecadaRequest;
+use App\Services\AttendanceRecalculationOutbox;
 use App\Services\TenantTimezone;
 use Carbon\Carbon;
 use Illuminate\Database\Connection;
@@ -11,11 +12,15 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
+use Throwable;
 
 class TenantKioskPunchController extends Controller
 {
-    public function store(RegistrarChecadaRequest $request, TenantTimezone $tenantTimezone): JsonResponse
-    {
+    public function store(
+        RegistrarChecadaRequest $request,
+        TenantTimezone $tenantTimezone,
+        AttendanceRecalculationOutbox $recalculationOutbox,
+    ): JsonResponse {
         $validated = $request->validated();
         $tenant = $request->attributes->get('tenant');
         $tenantTimezoneValue = $tenant->timezone ?? null;
@@ -47,10 +52,10 @@ class TenantKioskPunchController extends Controller
                 $this->resolveBranchTimezone($tenantConnection, $tenantTimezone, $tenantTimezoneValue, $existingPunch->branch_id ?? null),
                 true,
                 200,
+                $tenantConnection,
+                $recalculationOutbox,
             );
         }
-
-        $punchedAt = now('UTC');
 
         try {
             $result = $tenantConnection->transaction(function () use (
@@ -59,9 +64,9 @@ class TenantKioskPunchController extends Controller
                 $pin,
                 $clientEventId,
                 $request,
-                $punchedAt,
                 $tenantTimezone,
                 $tenantTimezoneValue,
+                $recalculationOutbox,
             ): ?array {
                 $lockedEmployee = $tenantConnection->table('employees')
                     ->where('id', $employee->id)
@@ -94,6 +99,7 @@ class TenantKioskPunchController extends Controller
                     ];
                 }
 
+                $punchedAt = now('UTC');
                 $lastDirection = $tenantConnection->table('punches')
                     ->where('employee_id', $lockedEmployee->id)
                     ->whereIn('direction', ['in', 'out'])
@@ -122,6 +128,8 @@ class TenantKioskPunchController extends Controller
                     'created_at' => $timestamp,
                 ]);
 
+                $recalculationOutbox->enqueue($tenantConnection, (int) $lockedEmployee->id, (int) $punchId);
+
                 return [
                     'punch' => $tenantConnection->table('punches')->where('id', $punchId)->first(),
                     'idempotent' => false,
@@ -147,6 +155,8 @@ class TenantKioskPunchController extends Controller
                 $this->resolveBranchTimezone($tenantConnection, $tenantTimezone, $tenantTimezoneValue, $existingPunch->branch_id ?? null),
                 true,
                 200,
+                $tenantConnection,
+                $recalculationOutbox,
             );
         }
 
@@ -156,7 +166,10 @@ class TenantKioskPunchController extends Controller
 
         $status = $result['idempotent'] ? 200 : 201;
 
-        return $this->punchResponse($employee, $result['punch'], $result['timezone'], $result['idempotent'], $status);
+        return $this->punchResponse(
+            $employee, $result['punch'], $result['timezone'], $result['idempotent'], $status,
+            $tenantConnection, $recalculationOutbox,
+        );
     }
 
     private function resolveBranchTimezone(
@@ -192,13 +205,29 @@ class TenantKioskPunchController extends Controller
         object $punch,
         string $timezone,
         bool $idempotent,
-        int $status
+        int $status,
+        Connection $tenantConnection,
+        AttendanceRecalculationOutbox $recalculationOutbox,
     ): JsonResponse {
         $punchedAt = Carbon::parse($punch->punched_at)->utc();
         $direction = (string) $punch->direction;
+        try {
+            $recalculationOutbox->ensureForPunch($tenantConnection, (int) $employee->id, (int) $punch->id);
+            $recalculation = $recalculationOutbox->process($tenantConnection, (int) $employee->id, (int) $punch->id);
+        } catch (Throwable $exception) {
+            report($exception);
+            $recalculation = ['status' => 'unknown', 'error_code' => 'recalculation_status_unavailable'];
+        }
+
+        $message = match ($recalculation['status']) {
+            'completed' => 'Checada registrada correctamente.',
+            'pending' => 'Checada registrada. El cálculo de asistencia está pendiente.',
+            'failed' => 'Checada registrada. El cálculo de asistencia requiere revisión.',
+            default => 'Checada registrada. No se pudo verificar el estado del cálculo.',
+        };
 
         return response()->json([
-            'message' => 'Checada registrada correctamente.',
+            'message' => $message,
             'punch' => [
                 'employee' => [
                     'employee_code' => $employee->employee_code,
@@ -211,6 +240,7 @@ class TenantKioskPunchController extends Controller
                 'timezone' => $timezone,
                 'idempotent' => $idempotent,
             ],
+            'recalculation' => $recalculation,
         ], $status);
     }
 }

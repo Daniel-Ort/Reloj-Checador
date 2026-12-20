@@ -35,7 +35,7 @@ class TenantBranchController extends Controller
         $tenantId = (int) $request->attributes->get('tenant')->id;
 
         $branch = DB::connection()->transaction(function () use ($planLimits, $tenantId, $validated): Branch {
-            $planLimits->assertCanAddTenantResource($tenantId, 'branches', Branch::query()->count());
+            $planLimits->assertCanAddTenantResource($tenantId, 'branches', fn (): int => Branch::query()->count());
 
             return DB::connection('tenant')->transaction(
                 fn (): Branch => Branch::query()->create($validated),

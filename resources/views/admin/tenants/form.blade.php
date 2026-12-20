@@ -60,6 +60,34 @@
             </section>
         @endif
 
+        @if ($tenant->exists)
+            <section class="rounded-lg bg-white p-6 shadow-sm sm:rounded-lg">
+                <h3 class="font-semibold text-gray-900">Permiso para reabrir jornadas cerradas</h3>
+                <form method="POST" action="{{ route('admin.tenants.attendance-reopen-permissions.store', $tenant) }}" class="mt-4 grid gap-4">
+                    @csrf
+                    <label class="block text-sm font-medium text-gray-700">Usuario
+                        <select name="target_user_id" required class="mt-1 block w-full rounded border-gray-300 shadow-sm">
+                            <option value="">Selecciona un usuario</option>
+                            @foreach ($tenant->memberships as $membership)
+                                <option value="{{ $membership->user_id }}">{{ $membership->user->name }} ({{ $membership->user->email }}){{ $membership->can_reopen_locked_days ? ' — permiso concedido' : '' }}</option>
+                            @endforeach
+                        </select>
+                    </label>
+                    <label class="block text-sm font-medium text-gray-700">Motivo
+                        <input name="reason" maxlength="500" required class="mt-1 block w-full rounded border-gray-300 shadow-sm">
+                    </label>
+                    <label class="block text-sm font-medium text-gray-700">Confirma tu contraseña
+                        <input type="password" name="current_password" autocomplete="current-password" required class="mt-1 block w-full rounded border-gray-300 shadow-sm">
+                    </label>
+                    <label class="flex items-center gap-2 text-sm text-gray-700">
+                        <input type="checkbox" name="confirmation" value="1" required>
+                        Confirmo que deseo conceder este permiso.
+                    </label>
+                    <div><button class="rounded bg-emerald-800 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-900">Conceder permiso</button></div>
+                </form>
+            </section>
+        @endif
+
         <form method="POST" action="{{ $tenant->exists ? route('admin.tenants.update', $tenant) : route('admin.tenants.store') }}" class="space-y-6 bg-white p-6 shadow-sm sm:rounded-lg">
             @csrf
             @if ($tenant->exists) @method('PUT') @endif

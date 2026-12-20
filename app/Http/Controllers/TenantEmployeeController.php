@@ -61,7 +61,7 @@ class TenantEmployeeController extends Controller
         $tenantId = (int) $request->attributes->get('tenant')->id;
 
         $employee = DB::connection()->transaction(function () use ($planLimits, $tenantId, $validated, $pin): Employee {
-            $planLimits->assertCanAddTenantResource($tenantId, 'employees', Employee::query()->count());
+            $planLimits->assertCanAddTenantResource($tenantId, 'employees', fn (): int => Employee::query()->count());
 
             return DB::connection('tenant')->transaction(function () use ($validated, $pin): Employee {
                 $employee = new Employee;

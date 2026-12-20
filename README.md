@@ -21,6 +21,12 @@ Laravel is a web application framework with expressive, elegant syntax. We belie
 
 Laravel is accessible, powerful, and provides tools required for large, robust applications.
 
+## Tenant control plane
+
+Set `TENANCY_CENTRAL_DOMAINS` to a comma-separated list of central hostnames; it defaults to the host in `APP_URL`. Central administration and tenant selection are only available on these hosts. Other hosts must match exactly one registered tenant domain.
+
+Run the central migrations and provision each tenant database before use. Tenant connections require the current schema version and the provisioner's `operation_id`; changing a database destination invalidates both and requires reprovisioning. The registered host and port may point to PgBouncer; configure and operate the pool separately. Tenant administrators can create new accounts and manage only their own company's memberships.
+
 ## Learning Laravel
 
 Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework.

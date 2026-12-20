@@ -1,6 +1,11 @@
 <?php
 
 return [
+    'central_domains' => array_filter(explode(',', (string) env(
+        'TENANCY_CENTRAL_DOMAINS',
+        parse_url((string) env('APP_URL', 'http://localhost'), PHP_URL_HOST) ?: 'localhost',
+    ))),
+
     'admin_database' => env('TENANT_ADMIN_DATABASE', 'postgres'),
 
     'database' => [

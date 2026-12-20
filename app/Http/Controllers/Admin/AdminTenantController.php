@@ -8,6 +8,7 @@ use App\Models\Plan;
 use App\Models\Tenant;
 use App\Models\TenantDatabase;
 use App\Models\User;
+use App\Services\PlanLimitService;
 use App\Services\Tenancy\TenantPolicyConfigurationException;
 use App\Services\Tenancy\TenantProvisioner;
 use Illuminate\Http\RedirectResponse;
@@ -38,7 +39,7 @@ class AdminTenantController extends Controller
         ]);
     }
 
-    public function store(TenantRequest $request, TenantProvisioner $provisioner): RedirectResponse
+    public function store(TenantRequest $request, TenantProvisioner $provisioner, PlanLimitService $planLimits): RedirectResponse
     {
         $data = $request->validated();
         $database = $data['database'] ?? [];
@@ -48,7 +49,7 @@ class AdminTenantController extends Controller
         $data['suspended_at'] = $data['status'] === 'suspended' ? now() : null;
         $temporaryPassword = null;
 
-        $tenant = DB::transaction(function () use ($data, $database, $adminName, $adminEmail, &$temporaryPassword): Tenant {
+        $tenant = DB::transaction(function () use ($data, $database, $adminName, $adminEmail, $planLimits, &$temporaryPassword): Tenant {
             $tenant = Tenant::create($data);
             $this->saveDatabase($tenant, $database);
 
@@ -62,6 +63,12 @@ class AdminTenantController extends Controller
                     'password' => $temporaryPassword,
                     'is_active' => true,
                 ]);
+            }
+
+            if ($tenant->plan_id !== null) {
+                $planLimits->assertCanAddUser((int) $tenant->id, (int) $user->id);
+            } else {
+                DB::table('tenants')->where('id', $tenant->id)->lockForUpdate()->firstOrFail();
             }
 
             $tenant->memberships()->updateOrCreate(
@@ -98,7 +105,7 @@ class AdminTenantController extends Controller
 
     public function edit(Tenant $tenant, TenantProvisioner $provisioner): View
     {
-        $tenant->load(['plan', 'database', 'primaryAdministrator.user']);
+        $tenant->load(['plan', 'database', 'primaryAdministrator.user', 'memberships.user']);
         $temporaryPassword = session()->pull('tenant_admin_temporary_password');
         $physicalDatabaseExists = null;
         $databaseStatusError = null;
@@ -192,6 +199,7 @@ class AdminTenantController extends Controller
             foreach (['database_name', 'host', 'port', 'username', 'credential_secret_ref', 'sslmode'] as $field) {
                 if ((string) $current->getAttribute($field) !== (string) $values[$field]) {
                     $values['schema_version'] = null;
+                    $values['operation_id'] = null;
                     $values['last_migrated_at'] = null;
 
                     break;

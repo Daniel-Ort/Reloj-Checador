@@ -9,7 +9,7 @@ class TenantDatabase extends Model
 {
     protected $fillable = [
         'tenant_id', 'database_name', 'host', 'port', 'username', 'credential_secret_ref',
-        'sslmode', 'schema_version', 'last_migrated_at', 'is_active',
+        'sslmode', 'schema_version', 'operation_id', 'last_migrated_at', 'is_active',
     ];
 
     protected function casts(): array
